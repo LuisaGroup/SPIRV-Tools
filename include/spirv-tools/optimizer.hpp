@@ -260,6 +260,14 @@ Optimizer::PassToken CreateStripReflectInfoPass();
 // non-semantic instructions.
 Optimizer::PassToken CreateStripNonSemanticInfoPass();
 
+// Creates a strip-dead-prototypes pass.
+// A strip-dead-prototypes pass removes every function declaration (the
+// OpFunction/OpFunctionEnd pair without a body) that nothing but debug
+// names and decorations refers to. A declaration that is the target of an
+// OpFunctionCall, an OpEntryPoint, an OpExecutionMode(Id), or any other
+// semantic use is kept, and functions with a body are never touched.
+Optimizer::PassToken CreateStripDeadPrototypesPass();
+
 // Creates an eliminate-dead-functions pass.
 // An eliminate-dead-functions pass will remove all functions that are not in
 // the call trees rooted at entry points and exported functions.  These

@@ -329,6 +329,8 @@ bool Optimizer::RegisterPassFromFlag(const std::string& flag,
     RegisterPass(CreateStripReflectInfoPass());
   } else if (pass_name == "strip-nonsemantic") {
     RegisterPass(CreateStripNonSemanticInfoPass());
+  } else if (pass_name == "strip-dead-prototypes") {
+    RegisterPass(CreateStripDeadPrototypesPass());
   } else if (pass_name == "fix-opextinst-opcodes") {
     RegisterPass(CreateOpExtInstWithForwardReferenceFixupPass());
   } else if (pass_name == "set-spec-const-default-value") {
@@ -833,6 +835,11 @@ Optimizer::PassToken CreateStripReflectInfoPass() {
 Optimizer::PassToken CreateStripNonSemanticInfoPass() {
   return MakeUnique<Optimizer::PassToken::Impl>(
       MakeUnique<opt::StripNonSemanticInfoPass>());
+}
+
+Optimizer::PassToken CreateStripDeadPrototypesPass() {
+  return MakeUnique<Optimizer::PassToken::Impl>(
+      MakeUnique<opt::StripDeadPrototypesPass>());
 }
 
 Optimizer::PassToken CreateEliminateDeadFunctionsPass() {

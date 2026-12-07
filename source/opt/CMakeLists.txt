@@ -142,6 +142,7 @@ set(SPIRV_TOOLS_OPT_SOURCES
   spread_volatile_semantics.h
   ssa_rewrite_pass.h
   strength_reduction_pass.h
+  strip_dead_prototypes_pass.h
   strip_debug_info_pass.h
   strip_nonsemantic_info_pass.h
   struct_cfg_analysis.h
@@ -282,6 +283,7 @@ set(SPIRV_TOOLS_OPT_SOURCES
   strength_reduction_pass.cpp
   float_div_opt_pass.cpp
   fma_contraction_pass.cpp
+  strip_dead_prototypes_pass.cpp
   strip_debug_info_pass.cpp
   strip_nonsemantic_info_pass.cpp
   struct_cfg_analysis.cpp

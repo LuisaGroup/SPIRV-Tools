@@ -18,6 +18,7 @@ set(SPIRV_TOOLS_OPT_SOURCES
   attributor_pass.h
   analyze_live_input_pass.h
   basic_block.h
+  bit_tracking_dce_pass.h
   block_merge_pass.h
   block_merge_util.h
   boolean_simplify_pass.h
@@ -41,6 +42,7 @@ set(SPIRV_TOOLS_OPT_SOURCES
   dataflow.h
   dead_branch_elim_pass.h
   dead_insert_elim_pass.h
+  dead_store_elim_pass.h
   dead_variable_elimination.h
   decoration_manager.h
   debug_info_manager.h
@@ -91,6 +93,7 @@ set(SPIRV_TOOLS_OPT_SOURCES
   liveness.h
   licm_pass.h
   load_combine_pass.h
+  load_cse_pass.h
   load_store_motion_pass.h
   local_access_chain_convert_pass.h
   local_redundancy_elimination.h
@@ -166,6 +169,7 @@ set(SPIRV_TOOLS_OPT_SOURCES
   attributor_pass.cpp
   analyze_live_input_pass.cpp
   basic_block.cpp
+  bit_tracking_dce_pass.cpp
   block_merge_pass.cpp
   block_merge_util.cpp
   boolean_simplify_pass.cpp
@@ -189,6 +193,7 @@ set(SPIRV_TOOLS_OPT_SOURCES
   dataflow.cpp
   dead_branch_elim_pass.cpp
   dead_insert_elim_pass.cpp
+  dead_store_elim_pass.cpp
   dead_variable_elimination.cpp
   decoration_manager.cpp
   debug_info_manager.cpp
@@ -234,6 +239,7 @@ set(SPIRV_TOOLS_OPT_SOURCES
   liveness.cpp
   licm_pass.cpp
   load_combine_pass.cpp
+  load_cse_pass.cpp
   load_store_motion_pass.cpp
   local_access_chain_convert_pass.cpp
   local_redundancy_elimination.cpp

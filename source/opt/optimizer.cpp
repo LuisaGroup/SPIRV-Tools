@@ -515,6 +515,12 @@ bool Optimizer::RegisterPassFromFlag(const std::string& flag,
     RegisterPass(CreateUpgradeMemoryModelPass());
   } else if (pass_name == "vector-dce") {
     RegisterPass(CreateVectorDCEPass());
+  } else if (pass_name == "bit-tracking-dce") {
+    RegisterPass(CreateBitTrackingDCEPass());
+  } else if (pass_name == "load-cse") {
+    RegisterPass(CreateLoadCSEPass());
+  } else if (pass_name == "dead-store-elim") {
+    RegisterPass(CreateDeadStoreElimPass());
   } else if (pass_name == "loop-unroll-partial") {
     int factor = (pass_args.size() > 0) ? atoi(pass_args.c_str()) : 0;
     if (factor > 0) {
@@ -1122,6 +1128,21 @@ Optimizer::PassToken CreateCopyPropagateArraysPass() {
 
 Optimizer::PassToken CreateVectorDCEPass() {
   return MakeUnique<Optimizer::PassToken::Impl>(MakeUnique<opt::VectorDCE>());
+}
+
+Optimizer::PassToken CreateBitTrackingDCEPass() {
+  return MakeUnique<Optimizer::PassToken::Impl>(
+      MakeUnique<opt::BitTrackingDCEPass>());
+}
+
+Optimizer::PassToken CreateLoadCSEPass() {
+  return MakeUnique<Optimizer::PassToken::Impl>(
+      MakeUnique<opt::LoadCSEPass>());
+}
+
+Optimizer::PassToken CreateDeadStoreElimPass() {
+  return MakeUnique<Optimizer::PassToken::Impl>(
+      MakeUnique<opt::DeadStoreElimPass>());
 }
 
 Optimizer::PassToken CreateReduceLoadSizePass(

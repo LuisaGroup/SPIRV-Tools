@@ -772,6 +772,28 @@ Optimizer::PassToken CreateCopyPropagateArraysPass();
 // a pass of ADCE will be able to remove.
 Optimizer::PassToken CreateVectorDCEPass();
 
+// Create a bit-tracking dead code elimination pass.
+// This pass tracks the bits that are provably zero and the bits that a consumer
+// can actually observe for every pure integer instruction, and replaces the
+// instructions whose demanded bits are all known to be zero by the zero
+// constant. It also drops bitwise operations that one operand fully covers. It
+// only rewrites pure side-effect-free integer operations inside a basic block.
+Optimizer::PassToken CreateBitTrackingDCEPass();
+
+// Create a restricted dominating-load common subexpression elimination pass.
+// This pass replaces a repeated OpLoad of the same canonicalized pointer by the
+// first dominating load, as long as no intervening instruction can have written
+// the location. It never hoists a load across a merge point or a loop boundary
+// and never extends a load's live range out of a loop.
+Optimizer::PassToken CreateLoadCSEPass();
+
+// Create a block-local dead store elimination pass.
+// This pass removes a store that is completely overwritten by a later store of
+// the same type in the same basic block, as long as no intervening read or
+// aliasing write can observe it. It never removes a store across a control-flow
+// edge.
+Optimizer::PassToken CreateDeadStoreElimPass();
+
 // Create a pass to reduce the size of loads.
 // This pass looks for loads of structures where only a few of its members are
 // used.  It replaces the loads feeding an OpExtract with an OpAccessChain and

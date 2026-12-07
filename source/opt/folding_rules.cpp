@@ -19,6 +19,7 @@
 
 #include "ir_builder.h"
 #include "source/latest_version_glsl_std_450_header.h"
+#include "source/opt/fp_decoration_util.h"
 #include "source/opt/ir_context.h"
 #include "source/spirv_constant.h"
 #include "source/spirv_target_env.h"
@@ -4555,6 +4556,722 @@ FoldingRule UpdateImageOperands() {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Wave 2a / A03: high-yield, strictly non-sinking folding rules.
+// ---------------------------------------------------------------------------
+
+// Returns true when |type| is an integer scalar or a vector of integers.
+// CooperativeVectorNV, booleans, floats, pointers and aggregate types are
+// rejected because the rewrites below reason about integer element widths only.
+bool IsIntScalarOrVectorType(const analysis::Type* type) {
+  if (type == nullptr) {
+    return false;
+  }
+  if (type->AsInteger() != nullptr) {
+    return true;
+  }
+  const analysis::Vector* vec_type = type->AsVector();
+  return vec_type != nullptr && vec_type->element_type()->AsInteger() != nullptr;
+}
+
+// Returns the number of components of |type| when it is an integer scalar (1)
+// or a vector of integers, and 0 otherwise.
+uint32_t IntScalarOrVectorComponentCount(const analysis::Type* type) {
+  if (type == nullptr) {
+    return 0;
+  }
+  if (type->AsInteger() != nullptr) {
+    return 1;
+  }
+  const analysis::Vector* vec_type = type->AsVector();
+  if (vec_type == nullptr || vec_type->element_type()->AsInteger() == nullptr) {
+    return 0;
+  }
+  return vec_type->element_count();
+}
+
+// Returns the flat list of scalar components of an integer scalar or integer
+// vector constant |c|. An empty list means |c| is not such a constant, so
+// callers can fail closed on any size mismatch.
+std::vector<const analysis::Constant*> GetIntConstantComponents(
+    analysis::ConstantManager* const_mgr, const analysis::Constant* c) {
+  if (c == nullptr || c->type() == nullptr) {
+    return {};
+  }
+  if (c->type()->AsVector() != nullptr) {
+    return c->GetVectorComponents(const_mgr);
+  }
+  if (c->type()->AsInteger() == nullptr) {
+    return {};
+  }
+  return {c};
+}
+
+// Returns true and writes the value of |c| into |*value| when |c| is a
+// non-negative integer constant. Signed constants with a negative value are
+// rejected so that every caller can use the result as a bit shift amount for an
+// unsigned interpretation.
+bool GetNonNegativeIntConstantValue(const analysis::Constant* c,
+                                    uint64_t* value) {
+  if (c == nullptr || value == nullptr) {
+    return false;
+  }
+  const analysis::Integer* int_type =
+      c->type() != nullptr ? c->type()->AsInteger() : nullptr;
+  if (int_type == nullptr) {
+    return false;
+  }
+  if (c->AsNullConstant() != nullptr) {
+    *value = 0;
+    return true;
+  }
+  if (c->AsIntConstant() == nullptr) {
+    return false;
+  }
+  if (int_type->IsSigned()) {
+    int64_t signed_value = c->GetSignExtendedValue();
+    if (signed_value < 0) {
+      return false;
+    }
+    *value = static_cast<uint64_t>(signed_value);
+  } else {
+    *value = c->GetZeroExtendedValue();
+  }
+  return true;
+}
+
+// Returns the literal words of the integer constant of |width| bits holding
+// |value|. SPIR-V zero extends every width below 32 bits into one 32-bit word,
+// and uses two words for 64-bit integers.
+std::vector<uint32_t> IntConstantWords(uint32_t width, uint64_t value) {
+  if (width == 64) {
+    return {static_cast<uint32_t>(value), static_cast<uint32_t>(value >> 32)};
+  }
+  return {static_cast<uint32_t>(value)};
+}
+
+// The relational comparison opcodes handled by CanonicalizeComparisonConstantRhs.
+static const constexpr spv::Op ComparisonOps[] = {
+    spv::Op::OpIEqual,
+    spv::Op::OpINotEqual,
+    spv::Op::OpSLessThan,
+    spv::Op::OpSGreaterThan,
+    spv::Op::OpSLessThanEqual,
+    spv::Op::OpSGreaterThanEqual,
+    spv::Op::OpULessThan,
+    spv::Op::OpUGreaterThan,
+    spv::Op::OpULessThanEqual,
+    spv::Op::OpUGreaterThanEqual,
+    spv::Op::OpFOrdEqual,
+    spv::Op::OpFOrdNotEqual,
+    spv::Op::OpFOrdLessThan,
+    spv::Op::OpFOrdGreaterThan,
+    spv::Op::OpFOrdLessThanEqual,
+    spv::Op::OpFOrdGreaterThanEqual,
+    spv::Op::OpFUnordEqual,
+    spv::Op::OpFUnordNotEqual,
+    spv::Op::OpFUnordLessThan,
+    spv::Op::OpFUnordGreaterThan,
+    spv::Op::OpFUnordLessThanEqual,
+    spv::Op::OpFUnordGreaterThanEqual};
+
+// Returns |op| with its relational direction flipped, and |op| unchanged when it
+// is an equality comparison (which is symmetric).
+spv::Op FlipComparisonOpcode(spv::Op op) {
+  switch (op) {
+    case spv::Op::OpSLessThan:
+      return spv::Op::OpSGreaterThan;
+    case spv::Op::OpSGreaterThan:
+      return spv::Op::OpSLessThan;
+    case spv::Op::OpSLessThanEqual:
+      return spv::Op::OpSGreaterThanEqual;
+    case spv::Op::OpSGreaterThanEqual:
+      return spv::Op::OpSLessThanEqual;
+    case spv::Op::OpULessThan:
+      return spv::Op::OpUGreaterThan;
+    case spv::Op::OpUGreaterThan:
+      return spv::Op::OpULessThan;
+    case spv::Op::OpULessThanEqual:
+      return spv::Op::OpUGreaterThanEqual;
+    case spv::Op::OpUGreaterThanEqual:
+      return spv::Op::OpULessThanEqual;
+    case spv::Op::OpFOrdLessThan:
+      return spv::Op::OpFOrdGreaterThan;
+    case spv::Op::OpFOrdGreaterThan:
+      return spv::Op::OpFOrdLessThan;
+    case spv::Op::OpFOrdLessThanEqual:
+      return spv::Op::OpFOrdGreaterThanEqual;
+    case spv::Op::OpFOrdGreaterThanEqual:
+      return spv::Op::OpFOrdLessThanEqual;
+    case spv::Op::OpFUnordLessThan:
+      return spv::Op::OpFUnordGreaterThan;
+    case spv::Op::OpFUnordGreaterThan:
+      return spv::Op::OpFUnordLessThan;
+    case spv::Op::OpFUnordLessThanEqual:
+      return spv::Op::OpFUnordGreaterThanEqual;
+    case spv::Op::OpFUnordGreaterThanEqual:
+      return spv::Op::OpFUnordLessThanEqual;
+    default:
+      // Equal / not-equal comparisons keep their opcode.
+      return op;
+  }
+}
+
+// Moves a constant left-hand operand of a comparison to the right-hand side and
+// flips the relation:
+//   %2 = OpSLessThan   %int %c %x  =>  %2 = OpSGreaterThan %int %x %c
+//   %2 = OpFOrdLessThan %float %c %x => %2 = OpFOrdGreaterThan %float %x %c
+//
+// A constant on the right makes the backend emit an immediate form and lets the
+// value-level rules that look for a canonical constant position fire. Nothing
+// moves across a merge point, so this is not a sinking transform.
+//
+// Swapping the operands of a relational FP comparison while flipping `<` with
+// `>` (and `<=` with `>=`) is IEEE-754 exact for every input, including NaN and
+// -0.0: a comparison only reports the ordering of its two operands and never
+// performs arithmetic, so no contraction or rounding is involved.
+FoldingRule CanonicalizeComparisonConstantRhs() {
+  return [](IRContext*, Instruction* inst,
+            const std::vector<const analysis::Constant*>& constants) {
+    if (constants.size() != 2 || inst->NumInOperands() != 2) {
+      return false;
+    }
+    // Strict convergence: fire only when the left operand is a constant and the
+    // right one is not. Both-constant and neither-constant cases are refused so
+    // the rule cannot reorder two constants nor oscillate with itself.
+    if (constants[0] == nullptr || constants[1] != nullptr) {
+      return false;
+    }
+    uint32_t lhs_id = inst->GetSingleWordInOperand(0);
+    uint32_t rhs_id = inst->GetSingleWordInOperand(1);
+    spv::Op flipped_opcode = FlipComparisonOpcode(inst->opcode());
+    inst->SetInOperands({{SPV_OPERAND_TYPE_ID, {rhs_id}},
+                         {SPV_OPERAND_TYPE_ID, {lhs_id}}});
+    if (flipped_opcode != inst->opcode()) {
+      inst->SetOpcode(flipped_opcode);
+    }
+    return true;
+  };
+}
+
+// Folds a select whose condition is the negation of another boolean:
+//   OpSelect (OpLogicalNot %c) %a %b  =>  OpSelect %c %b %a
+// OpLogicalNot has the same result type as its operand, so this works for a
+// scalar `%bool` and for a vector-of-bool condition alike.
+FoldingRule SelectLogicalNot() {
+  return [](IRContext* context, Instruction* inst,
+            const std::vector<const analysis::Constant*>&) {
+    if (inst->opcode() != spv::Op::OpSelect || inst->NumInOperands() != 3) {
+      return false;
+    }
+    analysis::DefUseManager* def_mgr = context->get_def_use_mgr();
+    Instruction* cond_inst =
+        def_mgr->GetDef(inst->GetSingleWordInOperand(0));
+    if (cond_inst == nullptr || cond_inst->opcode() != spv::Op::OpLogicalNot ||
+        cond_inst->NumInOperands() != 1) {
+      return false;
+    }
+    uint32_t inner_cond_id = cond_inst->GetSingleWordInOperand(0);
+    Instruction* inner_cond = def_mgr->GetDef(inner_cond_id);
+    if (inner_cond == nullptr || inner_cond->type_id() != cond_inst->type_id()) {
+      return false;
+    }
+    uint32_t true_id = inst->GetSingleWordInOperand(1);
+    uint32_t false_id = inst->GetSingleWordInOperand(2);
+    inst->SetInOperand(0, {inner_cond_id});
+    inst->SetInOperand(1, {false_id});
+    inst->SetInOperand(2, {true_id});
+    return true;
+  };
+}
+
+// Replaces an integer select of the two operands of a signed/unsigned
+// comparison by the matching GLSL.std.450 min/max:
+//   %c  = OpSLessThan %bool %a %b
+//   %r  = OpSelect %c %a %b            =>  %r = OpExtInst %type GLSL.std.450 SMin %a %b
+//
+// GLSL.std.450 SMin/SMax/UMin/UMax require the result type to be identical to
+// the type of both operands, so the rule only fires when |a| and |b| have
+// exactly the type of the select result. Requires the GLSL.std.450 import.
+FoldingRule SelectMinMax() {
+  return [](IRContext* context, Instruction* inst,
+            const std::vector<const analysis::Constant*>&) {
+    if (inst->opcode() != spv::Op::OpSelect || inst->NumInOperands() != 3) {
+      return false;
+    }
+    uint32_t ext_inst_id =
+        context->get_feature_mgr()->GetExtInstImportId_GLSLstd450();
+    if (ext_inst_id == 0) {
+      return false;
+    }
+    // Only scalar integers and integer vectors: rejects bool, float, pointer,
+    // struct/array/matrix, and CooperativeVectorNV results.
+    const analysis::Type* type =
+        context->get_type_mgr()->GetType(inst->type_id());
+    if (!IsIntScalarOrVectorType(type)) {
+      return false;
+    }
+
+    analysis::DefUseManager* def_mgr = context->get_def_use_mgr();
+    Instruction* cond_def =
+        def_mgr->GetDef(inst->GetSingleWordInOperand(0));
+    if (cond_def == nullptr || cond_def->NumInOperands() != 2) {
+      return false;
+    }
+
+    // (min_opcode, max_opcode) for the comparison feeding the select.
+    uint32_t min_opcode = 0;
+    uint32_t max_opcode = 0;
+    switch (cond_def->opcode()) {
+      case spv::Op::OpSLessThan:
+      case spv::Op::OpSLessThanEqual:
+        min_opcode = GLSLstd450SMin;
+        max_opcode = GLSLstd450SMax;
+        break;
+      case spv::Op::OpSGreaterThan:
+      case spv::Op::OpSGreaterThanEqual:
+        min_opcode = GLSLstd450SMax;
+        max_opcode = GLSLstd450SMin;
+        break;
+      case spv::Op::OpULessThan:
+      case spv::Op::OpULessThanEqual:
+        min_opcode = GLSLstd450UMin;
+        max_opcode = GLSLstd450UMax;
+        break;
+      case spv::Op::OpUGreaterThan:
+      case spv::Op::OpUGreaterThanEqual:
+        min_opcode = GLSLstd450UMax;
+        max_opcode = GLSLstd450UMin;
+        break;
+      default:
+        return false;
+    }
+
+    uint32_t a_id = cond_def->GetSingleWordInOperand(0);
+    uint32_t b_id = cond_def->GetSingleWordInOperand(1);
+    Instruction* a_def = def_mgr->GetDef(a_id);
+    Instruction* b_def = def_mgr->GetDef(b_id);
+    if (a_def == nullptr || b_def == nullptr) {
+      return false;
+    }
+    // GLSL.std.450 requires the result type and both operand types to carry the
+    // same type id.
+    if (a_def->type_id() != inst->type_id() ||
+        b_def->type_id() != inst->type_id()) {
+      return false;
+    }
+
+    uint32_t true_id = inst->GetSingleWordInOperand(1);
+    uint32_t false_id = inst->GetSingleWordInOperand(2);
+    uint32_t ext_opcode = 0;
+    if (true_id == a_id && false_id == b_id) {
+      ext_opcode = min_opcode;
+    } else if (true_id == b_id && false_id == a_id) {
+      ext_opcode = max_opcode;
+    } else {
+      return false;
+    }
+
+    Instruction::OperandList operands;
+    operands.push_back({SPV_OPERAND_TYPE_ID, {ext_inst_id}});
+    operands.push_back(
+        {SPV_OPERAND_TYPE_EXTENSION_INSTRUCTION_NUMBER, {ext_opcode}});
+    operands.push_back({SPV_OPERAND_TYPE_ID, {a_id}});
+    operands.push_back({SPV_OPERAND_TYPE_ID, {b_id}});
+    inst->SetOpcode(spv::Op::OpExtInst);
+    inst->SetInOperands(std::move(operands));
+    return true;
+  };
+}
+
+// Removes a redundant zero-extending conversion chain:
+//   %mid = OpUConvert %T_mid %x
+//   %r   = OpUConvert %T_out %mid
+// When the intermediate width is at least the outer width, the chain is the
+// same value as `OpUConvert %T_out %x` truncated/re-widened, so it collapses to
+// a single conversion (or to a plain copy when `%x` already has the outer type).
+FoldingRule FoldRedundantUConvert() {
+  return [](IRContext* context, Instruction* inst,
+            const std::vector<const analysis::Constant*>&) {
+    if (inst->opcode() != spv::Op::OpUConvert || inst->NumInOperands() != 1) {
+      return false;
+    }
+    analysis::DefUseManager* def_mgr = context->get_def_use_mgr();
+    Instruction* mid_inst =
+        def_mgr->GetDef(inst->GetSingleWordInOperand(0));
+    if (mid_inst == nullptr || mid_inst->opcode() != spv::Op::OpUConvert ||
+        mid_inst->NumInOperands() != 1) {
+      return false;
+    }
+    Instruction* src_inst =
+        def_mgr->GetDef(mid_inst->GetSingleWordInOperand(0));
+    if (src_inst == nullptr) {
+      return false;
+    }
+
+    analysis::TypeManager* type_mgr = context->get_type_mgr();
+    const analysis::Type* src_type = type_mgr->GetType(src_inst->type_id());
+    const analysis::Type* mid_type = type_mgr->GetType(mid_inst->type_id());
+    const analysis::Type* out_type = type_mgr->GetType(inst->type_id());
+    if (!IsIntScalarOrVectorType(src_type) ||
+        !IsIntScalarOrVectorType(mid_type) ||
+        !IsIntScalarOrVectorType(out_type)) {
+      return false;
+    }
+    uint32_t src_width = ElementWidth(src_type);
+    uint32_t mid_width = ElementWidth(mid_type);
+    uint32_t out_width = ElementWidth(out_type);
+
+    if (mid_width >= out_width && src_inst->type_id() == inst->type_id()) {
+      // Nothing is truncated anywhere: the chain is an identity.
+      inst->SetOpcode(spv::Op::OpCopyObject);
+      inst->SetInOperands({{SPV_OPERAND_TYPE_ID, {src_inst->result_id()}}});
+      return true;
+    }
+    // Encoding the same result as a single conversion is only possible when the
+    // intermediate type never truncates below the narrower of the two ends, and
+    // the source width differs from the destination width (SPIR-V forbids an
+    // OpUConvert whose operand and result types are identical).
+    if (src_width != out_width &&
+        mid_width >= std::min(src_width, out_width)) {
+      inst->SetInOperands({{SPV_OPERAND_TYPE_ID, {src_inst->result_id()}}});
+      return true;
+    }
+    return false;
+  };
+}
+
+// Removes a zero-extension that is fully masked away by a bitwise and:
+//   %wide = OpUConvert %T_wide %x_narrow
+//   %r    = OpBitwiseAnd %T_wide %wide %mask   =>  %r = OpCopyObject %wide
+// The rule fires when every bit of the narrow type is set in every component of
+// `%mask`, i.e. the mask keeps at least all `w_narrow` low bits. `%mask` may be a
+// scalar, a splat vector constant, or any vector constant whose components all
+// satisfy the requirement; a null constant never does (no bit is set).
+FoldingRule FoldRedundantAndUConvertMask() {
+  return [](IRContext* context, Instruction* inst,
+            const std::vector<const analysis::Constant*>& constants) {
+    if (inst->opcode() != spv::Op::OpBitwiseAnd || inst->NumInOperands() != 2 ||
+        constants.size() != 2) {
+      return false;
+    }
+    analysis::DefUseManager* def_mgr = context->get_def_use_mgr();
+    analysis::ConstantManager* const_mgr = context->get_constant_mgr();
+    analysis::TypeManager* type_mgr = context->get_type_mgr();
+
+    // `OpBitwiseAnd` is commutative, so the conversion may be either operand.
+    for (uint32_t uconv_idx = 0; uconv_idx < 2; ++uconv_idx) {
+      const analysis::Constant* mask = constants[1u - uconv_idx];
+      if (mask == nullptr) {
+        continue;
+      }
+      Instruction* uconv_inst =
+          def_mgr->GetDef(inst->GetSingleWordInOperand(uconv_idx));
+      if (uconv_inst == nullptr ||
+          uconv_inst->opcode() != spv::Op::OpUConvert ||
+          uconv_inst->NumInOperands() != 1) {
+        continue;
+      }
+      Instruction* narrow_inst =
+          def_mgr->GetDef(uconv_inst->GetSingleWordInOperand(0));
+      if (narrow_inst == nullptr) {
+        continue;
+      }
+      const analysis::Type* wide_type =
+          type_mgr->GetType(uconv_inst->type_id());
+      const analysis::Type* narrow_type =
+          type_mgr->GetType(narrow_inst->type_id());
+      if (!IsIntScalarOrVectorType(wide_type) ||
+          !IsIntScalarOrVectorType(narrow_type)) {
+        continue;
+      }
+      uint32_t wide_width = ElementWidth(wide_type);
+      uint32_t narrow_width = ElementWidth(narrow_type);
+      if (wide_width <= narrow_width) {
+        continue;
+      }
+      // Only the widths the mask arithmetic below is defined for.
+      if (narrow_width != 8 && narrow_width != 16 && narrow_width != 32) {
+        continue;
+      }
+      if (uconv_inst->type_id() != inst->type_id()) {
+        continue;
+      }
+      const uint64_t narrow_mask = (uint64_t{1} << narrow_width) - 1ull;
+      std::vector<const analysis::Constant*> mask_components =
+          GetIntConstantComponents(const_mgr, mask);
+      if (mask_components.empty()) {
+        continue;
+      }
+      bool keeps_all_narrow_bits = true;
+      for (const analysis::Constant* component : mask_components) {
+        if (component == nullptr || component->AsIntConstant() == nullptr ||
+            (component->GetZeroExtendedValue() & narrow_mask) != narrow_mask) {
+          keeps_all_narrow_bits = false;
+          break;
+        }
+      }
+      if (!keeps_all_narrow_bits) {
+        continue;
+      }
+      inst->SetOpcode(spv::Op::OpCopyObject);
+      inst->SetInOperands({{SPV_OPERAND_TYPE_ID, {uconv_inst->result_id()}}});
+      return true;
+    }
+    return false;
+  };
+}
+
+// Merges two chained logical shifts of the same direction into one:
+//   %mid = OpShiftLeftLogical %T %x %c1
+//   %r   = OpShiftLeftLogical %T %mid %c2   =>  %r = OpShiftLeftLogical %T %x (%c1 + %c2)
+// Both shift amounts must be uniform integer constants with
+// `c1 < width && c2 < width && c1 + c2 < width`, so the merged amount is a value
+// that is also defined for the type and the merge never hides a shifted-out bit
+// that the two-step form would have kept (there is none: 0 <= c1 + c2 < width).
+// Left and right shifts never mix, because `(x << a) >> b` is not a single
+// shift of the same direction when `b` exposes the zero-filled low bits.
+FoldingRule FoldChainedLogicalShifts() {
+  return [](IRContext* context, Instruction* inst,
+            const std::vector<const analysis::Constant*>& constants) {
+    const spv::Op opcode = inst->opcode();
+    if (opcode != spv::Op::OpShiftLeftLogical &&
+        opcode != spv::Op::OpShiftRightLogical) {
+      return false;
+    }
+    if (inst->NumInOperands() != 2 || constants.size() != 2 ||
+        constants[1] == nullptr) {
+      return false;
+    }
+    analysis::DefUseManager* def_mgr = context->get_def_use_mgr();
+    Instruction* inner_inst =
+        def_mgr->GetDef(inst->GetSingleWordInOperand(0));
+    if (inner_inst == nullptr || inner_inst->opcode() != opcode ||
+        inner_inst->NumInOperands() != 2 ||
+        inner_inst->type_id() != inst->type_id()) {
+      return false;
+    }
+    // The inner shift amount must be a constant as well.
+    analysis::ConstantManager* const_mgr = context->get_constant_mgr();
+    Instruction* inner_amount_inst =
+        def_mgr->GetDef(inner_inst->GetSingleWordInOperand(1));
+    if (inner_amount_inst == nullptr) {
+      return false;
+    }
+    const analysis::Constant* inner_amount =
+        const_mgr->FindDeclaredConstant(inner_amount_inst->result_id());
+    if (inner_amount == nullptr) {
+      return false;
+    }
+
+    analysis::TypeManager* type_mgr = context->get_type_mgr();
+    const analysis::Type* result_type =
+        type_mgr->GetType(inst->type_id());
+    if (!IsIntScalarOrVectorType(result_type)) {
+      return false;
+    }
+    uint32_t width = ElementWidth(result_type);
+    if (width != 8 && width != 16 && width != 32 && width != 64) {
+      return false;
+    }
+    Instruction* outer_amount_inst =
+        def_mgr->GetDef(inst->GetSingleWordInOperand(1));
+    if (outer_amount_inst == nullptr) {
+      return false;
+    }
+    const analysis::Type* amount_type =
+        type_mgr->GetType(outer_amount_inst->type_id());
+    if (!IsIntScalarOrVectorType(amount_type)) {
+      return false;
+    }
+    const uint32_t component_count =
+        IntScalarOrVectorComponentCount(result_type);
+    const uint32_t amount_component_count =
+        IntScalarOrVectorComponentCount(amount_type);
+    // SPIR-V requires the shift count to have the exact same component count
+    // as the shifted base (scalar with scalar, vector with matching vector).
+    if (component_count == 0 || amount_component_count != component_count) {
+      return false;
+    }
+    std::vector<const analysis::Constant*> inner_amounts =
+        GetIntConstantComponents(const_mgr, inner_amount);
+    std::vector<const analysis::Constant*> outer_amounts =
+        GetIntConstantComponents(const_mgr, constants[1]);
+    if (inner_amounts.size() != amount_component_count ||
+        outer_amounts.size() != amount_component_count) {
+      return false;
+    }
+
+    std::vector<uint64_t> merged_amounts;
+    merged_amounts.reserve(amount_component_count);
+    for (uint32_t i = 0; i < amount_component_count; ++i) {
+      uint64_t inner_value = 0;
+      uint64_t outer_value = 0;
+      if (!GetNonNegativeIntConstantValue(inner_amounts[i], &inner_value) ||
+          !GetNonNegativeIntConstantValue(outer_amounts[i], &outer_value)) {
+        return false;
+      }
+      if (inner_value >= width || outer_value >= width ||
+          inner_value + outer_value >= width) {
+        return false;
+      }
+      merged_amounts.push_back(inner_value + outer_value);
+    }
+
+    // Materialize the merged shift amount with the type of the outer shift's
+    // amount operand (already valid for `inst` and guaranteed to hold 0..63).
+    const uint32_t amount_type_id = outer_amount_inst->type_id();
+    const analysis::Constant* merged_amount = nullptr;
+    if (const analysis::Integer* scalar_amount_type =
+            amount_type->AsInteger()) {
+      merged_amount = const_mgr->GetConstant(
+          scalar_amount_type,
+          IntConstantWords(scalar_amount_type->width(), merged_amounts[0]));
+    } else {
+      const analysis::Vector* vector_amount_type = amount_type->AsVector();
+      const analysis::Integer* element_amount_type =
+          vector_amount_type->element_type()->AsInteger();
+      if (element_amount_type == nullptr ||
+          vector_amount_type->element_count() != amount_component_count) {
+        return false;
+      }
+      std::vector<uint32_t> component_ids;
+      component_ids.reserve(amount_component_count);
+      for (uint64_t value : merged_amounts) {
+        const analysis::Constant* element_constant = const_mgr->GetConstant(
+            element_amount_type,
+            IntConstantWords(element_amount_type->width(), value));
+        if (element_constant == nullptr) {
+          return false;
+        }
+        Instruction* element_inst =
+            const_mgr->GetDefiningInstruction(element_constant);
+        if (element_inst == nullptr) {
+          return false;
+        }
+        component_ids.push_back(element_inst->result_id());
+      }
+      merged_amount = const_mgr->GetConstant(vector_amount_type, component_ids);
+    }
+    if (merged_amount == nullptr) {
+      return false;
+    }
+    Instruction* merged_amount_inst =
+        const_mgr->GetDefiningInstruction(merged_amount, amount_type_id);
+    if (merged_amount_inst == nullptr) {
+      return false;
+    }
+
+    inst->SetInOperand(0, {inner_inst->GetSingleWordInOperand(0)});
+    inst->SetInOperand(1, {merged_amount_inst->result_id()});
+    return true;
+  };
+}
+
+// Resolves the |index|-th top-level element id of the composite produced by
+// |composite_id|, which must be an OpCompositeConstruct or an
+// OpConstantComposite. Fails when the element cannot be identified or does not
+// have exactly |expected_type_id|.
+//
+// The "one in-operand per top-level element" invariant has to be checked
+// explicitly: an OpCompositeConstruct of a vector may concatenate sub-vectors
+// (a vec4 from two vec2s), in which case the literal index does not address an
+// in-operand. Requiring `in-operand count == element count` for vectors and
+// `index < in-operand count` plus an exact result-type match rejects every such
+// concatenation shape, because a concatenated construct has fewer in-operands
+// than the result has components.
+bool ResolveCompositeElementId(IRContext* context, uint32_t composite_id,
+                               uint32_t index, uint32_t expected_type_id,
+                               uint32_t* element_id) {
+  if (element_id == nullptr) {
+    return false;
+  }
+  analysis::DefUseManager* def_mgr = context->get_def_use_mgr();
+  Instruction* composite_inst = def_mgr->GetDef(composite_id);
+  if (composite_inst == nullptr) {
+    return false;
+  }
+  if (composite_inst->opcode() != spv::Op::OpCompositeConstruct &&
+      composite_inst->opcode() != spv::Op::OpConstantComposite) {
+    return false;
+  }
+  if (index >= composite_inst->NumInOperands()) {
+    return false;
+  }
+  const analysis::Type* composite_type =
+      context->get_type_mgr()->GetType(composite_inst->type_id());
+  if (composite_type == nullptr) {
+    return false;
+  }
+  if (const analysis::Vector* vector_type = composite_type->AsVector()) {
+    if (composite_inst->NumInOperands() != vector_type->element_count()) {
+      return false;
+    }
+  }
+  uint32_t candidate_id = composite_inst->GetSingleWordInOperand(index);
+  Instruction* element_inst = def_mgr->GetDef(candidate_id);
+  if (element_inst == nullptr || element_inst->type_id() != expected_type_id) {
+    return false;
+  }
+  *element_id = candidate_id;
+  return true;
+}
+
+// Hoists a composite extract through a select of two statically built
+// composites:
+//   %s = OpSelect %cond %v1 %v2           (scalar bool condition)
+//   %r = OpCompositeExtract %T %s k   =>  %r = OpSelect %cond %v1[k] %v2[k]
+// The condition must be a scalar `OpTypeBool`: an OpSelect with a vector-of-bool
+// condition selects whole vectors component-wise, so a scalar element can never
+// be hoisted through it.
+FoldingRule SelectFeedingExtract() {
+  return [](IRContext* context, Instruction* inst,
+            const std::vector<const analysis::Constant*>&) {
+    if (inst->opcode() != spv::Op::OpCompositeExtract ||
+        inst->NumInOperands() != 2) {
+      return false;
+    }
+    analysis::DefUseManager* def_mgr = context->get_def_use_mgr();
+    Instruction* select_inst =
+        def_mgr->GetDef(inst->GetSingleWordInOperand(0));
+    if (select_inst == nullptr ||
+        select_inst->opcode() != spv::Op::OpSelect ||
+        select_inst->NumInOperands() != 3) {
+      return false;
+    }
+    uint32_t cond_id = select_inst->GetSingleWordInOperand(0);
+    Instruction* cond_inst = def_mgr->GetDef(cond_id);
+    if (cond_inst == nullptr) {
+      return false;
+    }
+    const analysis::Type* cond_type =
+        context->get_type_mgr()->GetType(cond_inst->type_id());
+    if (cond_type == nullptr || cond_type->AsBool() == nullptr) {
+      return false;
+    }
+    const uint32_t index = inst->GetSingleWordInOperand(1);
+    uint32_t true_element_id = 0;
+    uint32_t false_element_id = 0;
+    if (!ResolveCompositeElementId(
+            context, select_inst->GetSingleWordInOperand(1), index,
+            inst->type_id(), &true_element_id) ||
+        !ResolveCompositeElementId(
+            context, select_inst->GetSingleWordInOperand(2), index,
+            inst->type_id(), &false_element_id)) {
+      return false;
+    }
+    // The extract now computes the selected value directly, so reconcile the FP
+    // decorations it inherits: `NoContraction` is a requirement and must be
+    // unioned, `RelaxedPrecision` is a permission and must be intersected.
+    ReconcileHoistedDecorations(context, inst, select_inst);
+    inst->SetOpcode(spv::Op::OpSelect);
+    inst->SetInOperands({{SPV_OPERAND_TYPE_ID, {cond_id}},
+                         {SPV_OPERAND_TYPE_ID, {true_element_id}},
+                         {SPV_OPERAND_TYPE_ID, {false_element_id}}});
+    return true;
+  };
+}
+
 }  // namespace
 
 void FoldingRules::AddFoldingRules() {
@@ -4584,6 +5301,12 @@ void FoldingRules::AddFoldingRules() {
 
   rules_[spv::Op::OpBitReverse].push_back(BitReverseScalarOrVector());
 
+  // Wave 2a / A03: keep the constant on the right-hand side of a comparison so
+  // the backend can use an immediate operand and the value-level rules that
+  // expect a canonical constant position can fire.
+  for (auto op : ComparisonOps)
+    rules_[op].push_back(CanonicalizeComparisonConstantRhs());
+
   rules_[spv::Op::OpCompositeConstruct].push_back(
       CompositeExtractFeedingConstruct);
 
@@ -4597,6 +5320,10 @@ void FoldingRules::AddFoldingRules() {
   rules_[spv::Op::OpCompositeExtract].push_back(FMixFeedingExtract());
   rules_[spv::Op::OpCompositeExtract].push_back(CopyLogicalFeedingExtract);
   rules_[spv::Op::OpCompositeExtract].push_back(LoadFeedingExtract);
+  // Wave 2a / A03: hoist a scalar element extract through a select of two
+  // statically built composites. Registered last so the specialized extract
+  // rules above keep their priority.
+  rules_[spv::Op::OpCompositeExtract].push_back(SelectFeedingExtract());
 
   rules_[spv::Op::OpCompositeInsert].push_back(
       CompositeInsertToCompositeConstruct);
@@ -4666,6 +5393,16 @@ void FoldingRules::AddFoldingRules() {
   rules_[spv::Op::OpBitwiseAnd].push_back(RedundantAndOrXor());
   rules_[spv::Op::OpBitwiseAnd].push_back(RedundantAndAddSub());
   rules_[spv::Op::OpBitwiseAnd].push_back(RedundantAndShift());
+  // Wave 2a / A03: a zero-extended narrow value masked by a superset of its own
+  // bit range is the zero-extended value itself.
+  rules_[spv::Op::OpBitwiseAnd].push_back(FoldRedundantAndUConvertMask());
+
+  // Wave 2a / A03: collapse two same-direction logical shifts of a value into
+  // one shift when the merged amount is still in range.
+  rules_[spv::Op::OpShiftLeftLogical].push_back(FoldChainedLogicalShifts());
+  rules_[spv::Op::OpShiftRightLogical].push_back(FoldChainedLogicalShifts());
+
+  rules_[spv::Op::OpUConvert].push_back(FoldRedundantUConvert());
 
   rules_[spv::Op::OpPhi].push_back(RedundantPhi());
 
@@ -4675,6 +5412,11 @@ void FoldingRules::AddFoldingRules() {
 
   rules_[spv::Op::OpSelect].push_back(RedundantSelect());
   rules_[spv::Op::OpSelect].push_back(FoldConstantBooleanSelect());
+  // Wave 2a / A03: integer select patterns. Both rules run after the two
+  // identity/constant select rules above, so a trivially foldable select is
+  // already gone before they look at it.
+  rules_[spv::Op::OpSelect].push_back(SelectLogicalNot());
+  rules_[spv::Op::OpSelect].push_back(SelectMinMax());
 
   rules_[spv::Op::OpLogicalAnd].push_back(RedundantLogicalAnd());
 

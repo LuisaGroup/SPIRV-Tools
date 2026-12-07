@@ -87,6 +87,7 @@
 #include "source/opt/null_pass.h"
 #include "source/opt/opextinst_forward_ref_fixup_pass.h"
 #include "source/opt/private_to_local_pass.h"
+#include "source/opt/propagate_no_contraction_pass.h"
 #include "source/opt/reduce_load_size.h"
 #include "source/opt/redundancy_elimination.h"
 #include "source/opt/relax_float_ops_pass.h"

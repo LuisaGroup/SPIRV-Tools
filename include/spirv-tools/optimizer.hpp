@@ -1055,6 +1055,16 @@ Optimizer::PassToken CreateModifyMaximalReconvergencePass(bool add);
 // decoration, whatever its type, means the variable is left alone.  Handles
 // both OpVariable and OpUntypedVariableKHR.
 Optimizer::PassToken CreateNonWritablePropagationPass();
+// Creates a pass that propagates `NoContraction` backwards through
+// floating-point arithmetic.  SPIR-V only forbids fusing a multiply and an add
+// when neither instruction is decorated `NoContraction`, and producers
+// conventionally decorate only the consuming instruction.  This pass decorates
+// every floating-point arithmetic producer that feeds a `NoContraction`
+// instruction, transitively, so a later pass that duplicates, merges, or
+// reorders the producer cannot silently drop the constraint.  The walk stops at
+// loads, conversions, and anything else that cannot be contracted.  This pass is
+// opt-in: it is not part of any default optimization preset.
+Optimizer::PassToken CreatePropagateNoContractionPass();
 
 // Creates a pass to split combined image+sampler variables and function
 // parameters into separate image and sampler parts. Binding numbers and

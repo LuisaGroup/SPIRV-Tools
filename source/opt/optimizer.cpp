@@ -698,9 +698,11 @@ bool Optimizer::RegisterPassFromFlag(const std::string& flag,
     RegisterPass(CreateConstraintEliminationPass());
   } else if (pass_name == "call-site-splitting") {
     RegisterPass(CreateCallSiteSplittingPass());
-  } else if (pass_name == "load-store-motion") {
-    RegisterPass(CreateLoadStoreMotionPass());
-  } else if (pass_name == "load-combine") {
+    } else if (pass_name == "load-store-motion") {
+      RegisterPass(CreateLoadStoreMotionPass());
+    } else if (pass_name == "propagate-no-contraction") {
+      RegisterPass(CreatePropagateNoContractionPass());
+    } else if (pass_name == "load-combine") {
     RegisterPass(CreateLoadCombinePass());
   } else if (pass_name == "loop-flatten") {
     RegisterPass(CreateLoopFlattenPass());
@@ -1338,10 +1340,15 @@ Optimizer::PassToken CreateCalledValuePropagationPass() {
       MakeUnique<opt::CalledValuePropagationPass>());
 }
 
-Optimizer::PassToken CreateLoadStoreMotionPass() {
-  return MakeUnique<Optimizer::PassToken::Impl>(
-      MakeUnique<opt::LoadStoreMotionPass>());
-}
+  Optimizer::PassToken CreateLoadStoreMotionPass() {
+    return MakeUnique<Optimizer::PassToken::Impl>(
+        MakeUnique<opt::LoadStoreMotionPass>());
+  }
+
+  Optimizer::PassToken CreatePropagateNoContractionPass() {
+    return MakeUnique<Optimizer::PassToken::Impl>(
+        MakeUnique<opt::PropagateNoContractionPass>());
+  }
 
 Optimizer::PassToken CreateLoadCombinePass() {
   return MakeUnique<Optimizer::PassToken::Impl>(

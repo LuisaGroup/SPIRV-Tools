@@ -63,8 +63,9 @@ set(SPIRV_TOOLS_OPT_SOURCES
   fma_contraction_pass.h
   fold.h
   folding_rules.h
-  fold_spec_constant_op_and_composite_pass.h
-  freeze_spec_constant_value_pass.h
+    fold_spec_constant_op_and_composite_pass.h
+    fp_decoration_util.h
+    freeze_spec_constant_value_pass.h
   function_specialization_pass.h
   function.h
   graph.h
@@ -117,8 +118,9 @@ set(SPIRV_TOOLS_OPT_SOURCES
   passes.h
   pass.h
   pass_manager.h
-  private_to_local_pass.h
-  propagator.h
+    private_to_local_pass.h
+    propagate_no_contraction_pass.h
+    propagator.h
   reduce_load_size.h
   redundancy_elimination.h
   reflect.h
@@ -249,7 +251,8 @@ set(SPIRV_TOOLS_OPT_SOURCES
   loop_utils.cpp
   loop_unroller.cpp
   loop_unswitch_pass.cpp
-  mem_pass.cpp
+      mem_dependence_util.cpp
+    mem_pass.cpp
   merge_return_pass.cpp
   modify_maximal_reconvergence.cpp
   module.cpp
@@ -257,8 +260,9 @@ set(SPIRV_TOOLS_OPT_SOURCES
   optimizer.cpp
   pass.cpp
   pass_manager.cpp
-  private_to_local_pass.cpp
-  propagator.cpp
+    private_to_local_pass.cpp
+    propagate_no_contraction_pass.cpp
+    propagator.cpp
   reduce_load_size.cpp
   redundancy_elimination.cpp
   register_pressure.cpp

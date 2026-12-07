@@ -359,7 +359,7 @@ bool Optimizer::RegisterPassFromFlag(const std::string& flag,
     RegisterPass(CreateIfConversionPass());
   } else if (pass_name == "infer-address-spaces") {
     RegisterPass(CreateInferAddressSpacesPass());
-  } else if (pass_name == "infer-alignment") {
+  } else if (pass_name == "freeze-spec-const") {
     RegisterPass(CreateFreezeSpecConstantValuePass());
   } else if (pass_name == "function-specialization") {
     RegisterPass(CreateFunctionSpecializationPass());

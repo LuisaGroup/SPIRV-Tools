@@ -187,7 +187,10 @@ void LoadCSEPass::ProcessBlock(BasicBlock* bb, const Loop* cur_loop,
         break;
       }
       case spv::Op::OpControlBarrier:
-      case spv::Op::OpMemoryBarrier: {
+      case spv::Op::OpControlBarrierArriveEXT:
+      case spv::Op::OpControlBarrierWaitEXT:
+      case spv::Op::OpMemoryBarrier:
+      case spv::Op::OpMemoryNamedBarrier: {
         // A barrier makes every cached load observable.
         table->clear();
         break;

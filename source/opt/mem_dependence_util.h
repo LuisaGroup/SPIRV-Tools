@@ -109,8 +109,8 @@ bool HasMemoryHazardBetween(const Instruction* from, const Instruction* to,
 //    OpAtomicFAddEXT, OpAtomicFMinEXT, OpAtomicFMaxEXT,
 //    OpAtomicFlagTestAndSet, OpAtomicFlagClear)
 //  - OpFunctionCall (conservative - we can't see inside)
-//  - OpControlBarrier / OpMemoryBarrier
-//  - OpImageWrite
+//  - Ordinary, split and named barriers
+//  - OpImageWrite and cooperative matrix/vector writes or accumulations
 // OpAtomicLoad is NOT a modifier (it only reads).
 inline bool IsMemoryModifier(const Instruction* inst) {
   switch (inst->opcode()) {
@@ -139,8 +139,16 @@ inline bool IsMemoryModifier(const Instruction* inst) {
     case spv::Op::OpAtomicFlagClear:
     case spv::Op::OpFunctionCall:
     case spv::Op::OpControlBarrier:
+    case spv::Op::OpControlBarrierArriveEXT:
+    case spv::Op::OpControlBarrierWaitEXT:
     case spv::Op::OpMemoryBarrier:
+    case spv::Op::OpMemoryNamedBarrier:
     case spv::Op::OpImageWrite:
+    case spv::Op::OpCooperativeMatrixStoreKHR:
+    case spv::Op::OpCooperativeMatrixStoreNV:
+    case spv::Op::OpCooperativeVectorStoreNV:
+    case spv::Op::OpCooperativeVectorReduceSumAccumulateNV:
+    case spv::Op::OpCooperativeVectorOuterProductAccumulateNV:
       return true;
     default:
       return false;

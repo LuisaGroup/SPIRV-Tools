@@ -851,6 +851,8 @@ bool HasMemoryHazardBetween(const Instruction* from, const Instruction* to,
     switch (curr->opcode()) {
       case spv::Op::OpFunctionCall:
       case spv::Op::OpControlBarrier:
+      case spv::Op::OpControlBarrierArriveEXT:
+      case spv::Op::OpControlBarrierWaitEXT:
       case spv::Op::OpMemoryBarrier:
       case spv::Op::OpMemoryNamedBarrier:
       case spv::Op::OpKill:
@@ -887,12 +889,34 @@ bool HasMemoryHazardBetween(const Instruction* from, const Instruction* to,
     switch (curr->opcode()) {
       case spv::Op::OpLoad:
       case spv::Op::OpAtomicLoad:
+      case spv::Op::OpCooperativeMatrixLoadKHR:
+      case spv::Op::OpCooperativeMatrixLoadNV:
+      case spv::Op::OpCooperativeVectorLoadNV:
       case spv::Op::OpImageRead: {
         if (IsVolatileOrCoherentAccess(curr, ctx)) return true;
         if (check_loads && curr->NumInOperands() >= 1) {
           const uint32_t read_ptr_id = curr->GetSingleWordInOperand(0);
           if (QueryAlias(read_ptr_id, ptr_id, ctx) != AliasResult::NoAlias) {
             return true;
+          }
+        }
+        break;
+      }
+      case spv::Op::OpCooperativeVectorMatrixMulNV:
+      case spv::Op::OpCooperativeVectorMatrixMulAddNV: {
+        if (IsVolatileOrCoherentAccess(curr, ctx)) return true;
+        if (check_loads) {
+          if (curr->NumInOperands() < 3) return true;
+          const uint32_t matrix_id = curr->GetSingleWordInOperand(2);
+          if (QueryAlias(matrix_id, ptr_id, ctx) != AliasResult::NoAlias) {
+            return true;
+          }
+          if (curr->opcode() == spv::Op::OpCooperativeVectorMatrixMulAddNV) {
+            if (curr->NumInOperands() < 6) return true;
+            const uint32_t bias_id = curr->GetSingleWordInOperand(5);
+            if (QueryAlias(bias_id, ptr_id, ctx) != AliasResult::NoAlias) {
+              return true;
+            }
           }
         }
         break;

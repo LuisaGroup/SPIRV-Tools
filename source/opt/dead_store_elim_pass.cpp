@@ -137,7 +137,10 @@ bool DeadStoreElimPass::ProcessBlock(BasicBlock* block) {
         break;
       }
       case spv::Op::OpLoad:
-      case spv::Op::OpAtomicLoad: {
+      case spv::Op::OpAtomicLoad:
+      case spv::Op::OpCooperativeMatrixLoadKHR:
+      case spv::Op::OpCooperativeMatrixLoadNV:
+      case spv::Op::OpCooperativeVectorLoadNV: {
         if (IsVolatileOrCoherentAccess(inst, context())) {
           overwritten.clear();
           break;
@@ -162,6 +165,24 @@ bool DeadStoreElimPass::ProcessBlock(BasicBlock* block) {
         // candidate.
         EraseAliasingStores(&overwritten, inst->GetSingleWordInOperand(0));
         EraseAliasingStores(&overwritten, inst->GetSingleWordInOperand(1));
+        break;
+      }
+      case spv::Op::OpCooperativeVectorMatrixMulNV:
+      case spv::Op::OpCooperativeVectorMatrixMulAddNV: {
+        // Matrix (and optional bias) storage is read without an OpLoad.
+        if (IsVolatileOrCoherentAccess(inst, context()) ||
+            inst->NumInOperands() < 3) {
+          overwritten.clear();
+          break;
+        }
+        EraseAliasingStores(&overwritten, inst->GetSingleWordInOperand(2));
+        if (inst->opcode() == spv::Op::OpCooperativeVectorMatrixMulAddNV) {
+          if (inst->NumInOperands() < 6) {
+            overwritten.clear();
+          } else {
+            EraseAliasingStores(&overwritten, inst->GetSingleWordInOperand(5));
+          }
+        }
         break;
       }
       case spv::Op::OpImageRead:

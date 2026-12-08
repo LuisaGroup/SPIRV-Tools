@@ -40,9 +40,11 @@ class StripDeadPrototypesPass : public Pass {
   Status Process() override;
 
   IRContext::Analysis GetPreservedAnalyses() override {
-    return IRContext::kAnalysisCFG | IRContext::kAnalysisDominatorAnalysis |
-           IRContext::kAnalysisLoopAnalysis | IRContext::kAnalysisTypes |
-           IRContext::kAnalysisConstants;
+    // EliminateFunction erases Function objects. CFG, dominator and loop
+    // analyses are keyed by Function*, so preserving them would leave dangling
+    // keys for later passes in the same pipeline.
+    return IRContext::kAnalysisDefUse | IRContext::kAnalysisConstants |
+           IRContext::kAnalysisTypes;
   }
 };
 

@@ -209,6 +209,12 @@ class LoopUnrollerUtilsImpl {
   // Add all blocks_to_add_ to function_ at the |insert_point|.
   void AddBlocksToFunction(const BasicBlock* insert_point);
 
+  // Moves the blocks of |loop| that are laid out after its merge block to just
+  // before the merge block, keeping their relative order. The header must
+  // already be laid out before the merge block, which can only fail when the
+  // merge is unreachable.
+  void MoveLoopBlocksBeforeMerge(Loop* loop);
+
   // Duplicates the |old_loop|, cloning each body and remapping the ids without
   // removing instructions or changing relative structure. Result will be stored
   // in |new_loop|.
@@ -370,6 +376,10 @@ void LoopUnrollerUtilsImpl::Init(Loop* loop) {
   // Blocks are stored in an unordered set of ids in the loop class, we need to
   // create the dominator ordered list.
   ComputeLoopOrderedBlocks(loop);
+
+  // The unrolled copies are inserted in front of the merge block, so every
+  // original loop block has to be laid out before it.
+  MoveLoopBlocksBeforeMerge(loop);
 }
 
 // This function is used to partially unroll the loop when the factor provided
@@ -793,6 +803,16 @@ bool LoopUnrollerUtilsImpl::FoldConditionBlock(BasicBlock* condition_block,
   DebugScope scope = old_branch.GetDebugScope();
   const std::vector<Instruction> lines = old_branch.dbg_line_insts();
 
+  // The condition block can also be the header of a selection construct when
+  // it is not the loop header. An OpSelectionMerge must be followed by a
+  // conditional branch or a switch, so remove it with the branch.
+  // LoopUtils::CanPerformUnroll checks that nothing else in the selection
+  // construct depends on it.
+  Instruction* merge_inst = condition_block->GetMergeInst();
+  if (merge_inst && merge_inst->opcode() == spv::Op::OpSelectionMerge) {
+    context_->KillInst(merge_inst);
+  }
+
   context_->KillInst(&old_branch);
   // Add the new unconditional branch to the merge block.
   InstructionBuilder builder(
@@ -890,6 +910,17 @@ bool LoopUnrollerUtilsImpl::DuplicateLoop(Loop* old_loop, Loop* new_loop) {
   new_loop->SetLatchBlock(state_.new_latch_block);
   new_loop->SetMergeBlock(new_merge.release());
   return true;
+}
+
+void LoopUnrollerUtilsImpl::MoveLoopBlocksBeforeMerge(Loop* loop) {
+  // The original layout already puts every block before the blocks it
+  // dominates, so keeping the moved blocks in that order is enough.
+  function_.MoveBasicBlocksBefore(
+      loop->GetMergeBlock(), [loop](const BasicBlock* bb) {
+        assert(bb != loop->GetHeaderBlock() &&
+               "Loop header is laid out after its merge block.");
+        return loop->IsInsideLoop(bb);
+      });
 }
 
 // Whenever the utility copies a block it stores it in a temporary buffer, this
@@ -1039,6 +1070,35 @@ bool LoopUnrollerUtilsImpl::PartiallyUnroll(Loop* loop, size_t factor) {
  * End LoopUtilsImpl.
  */
 
+// Returns true if the OpSelectionMerge of |condition_block|, if it has one,
+// can be removed when its conditional branch is folded into an unconditional
+// branch to its true target. That holds if the construct is only the header
+// (the merge block is the true target), or if every edge into the merge block
+// is an OpBranch from a block whose innermost construct is that selection.
+// Any other edge into the merge block is a break out of the selection, or out
+// of a construct nested in it, and is only valid while the selection exists.
+bool CanRemoveConditionSelectionMerge(IRContext* context,
+                                      const BasicBlock* condition_block) {
+  const Instruction* merge_inst = condition_block->GetMergeInst();
+  if (!merge_inst || merge_inst->opcode() != spv::Op::OpSelectionMerge) {
+    return true;
+  }
+  const uint32_t merge_id = merge_inst->GetSingleWordInOperand(0);
+  if (merge_id == condition_block->ctail()->GetSingleWordInOperand(1)) {
+    return true;
+  }
+
+  StructuredCFGAnalysis* struct_cfg = context->GetStructuredCFGAnalysis();
+  for (uint32_t pred_id : context->cfg()->preds(merge_id)) {
+    const BasicBlock* pred = context->cfg()->block(pred_id);
+    if (pred->ctail()->opcode() != spv::Op::OpBranch ||
+        struct_cfg->ContainingConstruct(pred_id) != condition_block->id()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 /*
@@ -1064,6 +1124,12 @@ bool LoopUtils::CanPerformUnroll() {
   // Check that we can find the number of loop iterations.
   if (!loop_->FindNumberOfIterations(induction, &*condition->ctail(), nullptr))
     return false;
+
+  // Unrolling folds the conditional branch in the condition block. If that
+  // block is also a selection header, the OpSelectionMerge has to go with it,
+  // which is only valid if nothing else in the selection branches to its
+  // merge block.
+  if (!CanRemoveConditionSelectionMerge(context_, condition)) return false;
 
 #ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
   // ClusterFuzz/OSS-Fuzz is likely to yield examples with very high loop

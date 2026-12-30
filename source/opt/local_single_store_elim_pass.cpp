@@ -127,6 +127,8 @@ void LocalSingleStoreElimPass::InitExtensionAllowList() {
       "SPV_NV_shader_subgroup_partitioned",
     "SPV_EXT_shader_subgroup_partitioned",
     "SPV_KHR_subgroup_rotate",
+    "SPV_KHR_expect_assume",
+    "SPV_KHR_fma",
       "SPV_EXT_descriptor_indexing",
       "SPV_EXT_descriptor_heap",
       "SPV_NV_fragment_shader_barycentric",

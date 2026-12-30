@@ -52,6 +52,16 @@ Pass::Status DeadVariableElimination::Process() {
           }
         });
 
+    // A binding-decorated variable is part of the host-visible descriptor
+    // interface. When the optimizer is asked to preserve bindings, keep it
+    // even when the shader itself never references it.
+    if (count != kMustKeep && context()->preserve_bindings() &&
+        (get_decoration_mgr()->HasDecoration(
+             result_id, uint32_t(spv::Decoration::Binding)) ||
+         get_decoration_mgr()->HasDecoration(
+             result_id, uint32_t(spv::Decoration::DescriptorSet)))) {
+      count = kMustKeep;
+    }
     if (count != kMustKeep) {
       // If we don't have to keep the instruction for other reasons, then look
       // at the uses and count the number of real references.

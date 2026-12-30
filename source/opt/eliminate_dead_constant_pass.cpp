@@ -19,6 +19,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "source/opt/decoration_manager.h"
 #include "source/opt/def_use_manager.h"
 #include "source/opt/log.h"
 #include "source/opt/reflect.h"
@@ -33,6 +34,15 @@ Pass::Status EliminateDeadConstantPass::Process() {
   // annotation instructions do not count, except for the <id> operands of
   // OpDecorateId and OpMemberDecorateIdEXT.
   std::unordered_map<Instruction*, size_t> use_counts;
+  // A specialization constant decorated with SpecId belongs to the
+  // host-visible module interface: the caller binds a value to its SpecId
+  // at pipeline creation even when no instruction reads it. Annotation
+  // instructions are not counted as uses below, so an unreferenced
+  // SpecId-decorated constant looks dead. When the optimizer is asked to
+  // preserve specialization constants, keep such definitions alive and
+  // protect them from the back-propagation walk as well.
+  std::unordered_set<Instruction*> preserved_spec_consts;
+  const bool preserve_spec_consts = context()->preserve_spec_constants();
   std::vector<Instruction*> constants = context()->GetConstants();
   for (auto* c : constants) {
     uint32_t const_id = c->result_id();
@@ -51,6 +61,12 @@ Pass::Status EliminateDeadConstantPass::Process() {
           }
         });
     use_counts[c] = count;
+    if (preserve_spec_consts &&
+        context()->get_decoration_mgr()->HasDecoration(
+            const_id, uint32_t(spv::Decoration::SpecId))) {
+      preserved_spec_consts.insert(c);
+      continue;
+    }
     if (!count) {
       working_list.insert(c);
     }
@@ -84,7 +100,8 @@ Pass::Status EliminateDeadConstantPass::Process() {
           // less than 1 before it decreases.
           SPIRV_ASSERT(consumer(), use_counts[def_inst] > 0);
           --use_counts[def_inst];
-          if (!use_counts[def_inst]) {
+          if (!use_counts[def_inst] &&
+              preserved_spec_consts.count(def_inst) == 0) {
             working_list.insert(def_inst);
           }
         }

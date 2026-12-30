@@ -714,6 +714,26 @@ bool Optimizer::RegisterPassFromFlag(const std::string& flag,
     RegisterPass(CreateLoopFlattenPass());
   } else if (pass_name == "loop-reroll") {
     RegisterPass(CreateLoopRerollPass());
+  } else if (pass_name == "fma-contraction") {
+    // Fork pass: contract same-block single-use OpFMul + OpFAdd/OpFSub into
+    // OpFmaKHR. --fma-contraction selects GLSL.std.450 Fma (the default used
+    // by CreateFmaContractionPass(false)); --fma-contraction=khr selects
+    // OpFmaKHR and declares SPV_KHR_fma.
+    if (pass_args.empty() || pass_args == "glsl") {
+      RegisterPass(CreateFmaContractionPass(false));
+    } else if (pass_args == "khr") {
+      RegisterPass(CreateFmaContractionPass(true));
+    } else {
+      Errorf(consumer(), nullptr, {},
+             "Invalid argument for --fma-contraction: %s (expected 'khr' or "
+             "'glsl')",
+             pass_args.c_str());
+      return false;
+    }
+  } else if (pass_name == "boolean-simplify") {
+    RegisterPass(CreateBooleanSimplifyPass());
+  } else if (pass_name == "float-div-opt") {
+    RegisterPass(CreateFloatDivOptPass());
   } else {
     Errorf(consumer(), nullptr, {},
            "Unknown flag '--%s'. Use --help for a list of valid flags",

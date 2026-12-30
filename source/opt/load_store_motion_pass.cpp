@@ -76,6 +76,64 @@ Instruction* FirstNonPhi(BasicBlock* block) {
   return block->terminator();
 }
 
+// Returns true when |type_id| is (or contains) an 8/16-bit integer or 16-bit
+// float type whose use is restricted by the module capabilities. This mirrors
+// the validator's ValidateSmallTypeUses rule: without the corresponding
+// arithmetic capability (Int8 / Int16 / Float16) such a value may only be
+// stored, converted or copied, so synthesizing an OpPhi of that type would
+// produce invalid SPIR-V.
+bool IsLimitedUseSmallType(IRContext* ctx, uint32_t type_id) {
+  FeatureManager* features = ctx->get_feature_mgr();
+  const bool check_int16 = !features->HasCapability(spv::Capability::Int16);
+  const bool check_int8 = !features->HasCapability(spv::Capability::Int8);
+  const bool check_float16 = !features->HasCapability(spv::Capability::Float16);
+  if (!check_int16 && !check_int8 && !check_float16) return false;
+
+  std::vector<uint32_t> work;
+  work.push_back(type_id);
+  for (size_t visited = 0; !work.empty() && visited < 1024; ++visited) {
+    const uint32_t id = work.back();
+    work.pop_back();
+    Instruction* inst = ctx->get_def_use_mgr()->GetDef(id);
+    if (inst == nullptr) continue;
+    switch (inst->opcode()) {
+      case spv::Op::OpTypeInt: {
+        const uint32_t width = inst->GetSingleWordInOperand(0);
+        if ((check_int8 && width == 8) || (check_int16 && width == 16))
+          return true;
+        break;
+      }
+      case spv::Op::OpTypeFloat: {
+        // Bfloat16 carries a trailing encoding operand and is exempt from the
+        // validator's limited-use restriction.
+        if (inst->NumInOperands() == 1u) {
+          const uint32_t width = inst->GetSingleWordInOperand(0);
+          if (check_float16 && width == 16) return true;
+        }
+        break;
+      }
+      case spv::Op::OpTypeArray:
+      case spv::Op::OpTypeRuntimeArray:
+      case spv::Op::OpTypeVector:
+      case spv::Op::OpTypeMatrix:
+      case spv::Op::OpTypeImage:
+      case spv::Op::OpTypeSampledImage:
+      case spv::Op::OpTypeCooperativeMatrixNV:
+      case spv::Op::OpTypeCooperativeMatrixKHR:
+      case spv::Op::OpTypeVectorIdEXT:
+        work.push_back(inst->GetSingleWordInOperand(0));
+        break;
+      case spv::Op::OpTypeStruct:
+        for (uint32_t i = 0; i < inst->NumInOperands(); ++i)
+          work.push_back(inst->GetSingleWordInOperand(i));
+        break;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -627,6 +685,12 @@ bool LoadStoreMotionPass::MergeStores(BasicBlock* header, BasicBlock* merge,
     if (value_def_a == nullptr) continue;
     const uint32_t val_type_id = value_def_a->type_id();
     if (val_type_id == 0) continue;
+
+    // A synthesized OpPhi of a restricted small type (e.g. an 8-bit storage
+    // char without the Int8 capability) would be invalid; leave this store
+    // pair in place instead.
+    if (value_a != value_b && IsLimitedUseSmallType(ctx, val_type_id))
+      continue;
 
     // Recompute the insertion point on every sunk store: all `OpPhi`s must end
     // up before all `OpStore`s, and later sinks must go before earlier ones to
